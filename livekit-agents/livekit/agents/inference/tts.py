@@ -418,6 +418,40 @@ class TTS(tts.TTS):
         )
         self._streams = weakref.WeakSet[SynthesizeStream]()
 
+    class Markup(tts.TTS.Markup):
+        def __init__(self, gateway_tts: TTS) -> None:
+            super().__init__(gateway_tts)
+            self._gateway_tts = gateway_tts
+
+        def _provider_key(self) -> str:
+            model = self._gateway_tts._opts.model
+            provider = model.split("/")[0]
+            if provider == "inworld" and "tts-2" in model:
+                return "inworld"
+            elif provider == "inworld":
+                return ""  # older inworld models don't support markup
+            return provider
+
+        def llm_instructions(self) -> str | None:
+            from ..tts._provider_format import llm_instructions
+
+            return llm_instructions(self._provider_key())
+
+        def to_text(self, text: str) -> str:
+            from ..tts._provider_format import strip_markup
+
+            return strip_markup(self._provider_key(), text)
+
+        def normalize(self, text: str) -> str:
+            from ..tts._provider_format import normalize_markup
+
+            return normalize_markup(self._provider_key(), text)
+
+        def convert(self, text: str) -> str:
+            from ..tts._provider_format import convert_markup
+
+            return convert_markup(self._provider_key(), text)
+
     @classmethod
     def from_model_string(cls, model: str) -> TTS:
         """Create a TTS instance from a model string
@@ -581,7 +615,12 @@ class SynthesizeStream(tts.SynthesizeStream):
             mime_type="audio/pcm",
         )
 
-        sent_tokenizer_stream = tokenize.basic.SentenceTokenizer().stream()
+        from ..tts._provider_format import max_input_len
+
+        provider = self._opts.model.split("/")[0]
+        sent_tokenizer_stream = tokenize.blingfire.SentenceTokenizer(
+            max_token_len=max_input_len(provider),
+        ).stream()
         input_sent_event = asyncio.Event()
 
         async def _input_task() -> None:
@@ -589,7 +628,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                 if isinstance(data, self._FlushSentinel):
                     sent_tokenizer_stream.flush()
                     continue
-                sent_tokenizer_stream.push_text(data)
+                sent_tokenizer_stream.push_text(self._tts.markup.normalize(data))
 
             sent_tokenizer_stream.end_input()
 
@@ -598,7 +637,9 @@ class SynthesizeStream(tts.SynthesizeStream):
             base_pkt["type"] = "input_transcript"
             async for ev in sent_tokenizer_stream:
                 token_pkt = base_pkt.copy()
-                token_pkt["transcript"] = ev.token + " "
+                converted = self._tts.markup.convert(ev.token)
+                logger.debug("[TTS→API] %s", converted)
+                token_pkt["transcript"] = converted + " "
                 generation_config: dict[str, Any] = {}
                 if self._opts.voice:
                     generation_config["voice"] = self._opts.voice
