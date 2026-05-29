@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import time
+from collections.abc import Callable
 from enum import Enum, unique
 from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, TypeVar
 
@@ -31,6 +33,7 @@ from .speech_handle import SpeechHandle
 
 if TYPE_CHECKING:
     from .agent_session import AgentSession
+    from .tool_executor import UpdatePromptArgs, _ToolExecutor
 
 
 Userdata_T = TypeVar("Userdata_T")
@@ -50,6 +53,13 @@ class RunContext(Generic[Userdata_T]):
         self._function_call = function_call
 
         self._initial_step_idx = speech_handle.num_steps - 1
+
+        # synthesized progress-update pairs, populated whether or not an executor is attached
+        self._updates: list[tuple[FunctionCall, FunctionCallOutput]] = []
+
+        # set/cleared by the executor around the tool's lifetime
+        self._executor: _ToolExecutor | None = None
+        self._first_update_fut: asyncio.Future[Any] | None = None
 
     @property
     def session(self) -> AgentSession[Userdata_T]:
@@ -86,6 +96,103 @@ class RunContext(Generic[Userdata_T]):
         this method only waits for the assistant's spoken response prior running
         this tool to finish playing."""
         await self.speech_handle._wait_for_generation(step_idx=self._initial_step_idx)
+
+    async def update(
+        self,
+        message: str | Any,
+        *,
+        template: str | Callable[[UpdatePromptArgs], str] | None = None,
+    ) -> None:
+        """Push a progress update into the conversation.
+
+        The first update releases control to the LLM with ``message`` as the tool's
+        synthetic return; subsequent updates are coalesced into a deferred reply.
+        Outside the voice path (e.g. ``execute_function_call``) updates are recorded
+        on the result but no reply is fired.
+
+        Args:
+            message: Progress message; strings are wrapped by ``template``.
+            template: Per-call override — either a ``str.format()`` template or a
+                callable receiving ``UpdatePromptArgs``. Defaults to the executor's
+                resolved ``update`` template (or the module default when standalone).
+        """
+        if isinstance(message, str):
+            if template is None:
+                if self._executor is not None:
+                    template = self._executor._tool_prompts["update"]
+                else:
+                    from .tool_executor import UPDATE_TEMPLATE
+
+                    template = UPDATE_TEMPLATE
+            from .tool_executor import _render
+
+            message = _render(
+                template,
+                {
+                    "function_name": self.function_call.name,
+                    "call_id": self.function_call.call_id,
+                    "message": message,
+                },
+            )
+
+        # first update keeps the original call_id
+        update_step = len(self._updates)
+        pair = self._make_update_pair(
+            message, call_id_suffix=f"_update_{update_step}" if update_step > 0 else ""
+        )
+        self._updates.append(pair)
+
+        if self._executor is None:
+            return  # standalone — nothing else to do
+
+        assert self._first_update_fut is not None
+        if not self._first_update_fut.done():
+            self._first_update_fut.set_result(message)
+            self._function_call.extra["__livekit_agents_tool_non_blocking"] = True
+            return
+
+        await self._executor._enqueue_reply(self, [pair[0], pair[1]])
+
+    def _attach_executor(
+        self, executor: _ToolExecutor, first_update_fut: asyncio.Future[Any]
+    ) -> None:
+        if self._first_update_fut is not None:
+            raise ValueError("Executor already attached")
+        self._executor = executor
+        self._first_update_fut = first_update_fut
+
+    def _detach_executor(self) -> None:
+        self._executor = None
+        self._first_update_fut = None
+
+    def _make_update_pair(
+        self, message: Any, *, call_id_suffix: str = ""
+    ) -> tuple[FunctionCall, FunctionCallOutput]:
+        """Synthesize a (FunctionCall, FunctionCallOutput) pair for a progress update.
+
+        The new FunctionCall carries ``{call_id}{call_id_suffix}``; name/arguments/extra
+        are copied. ``make_tool_output`` is reused so error handling matches dispatch.
+        """
+        from .generation import make_tool_output
+
+        fnc_call = FunctionCall(
+            call_id=f"{self.function_call.call_id}{call_id_suffix}",
+            name=self.function_call.name,
+            arguments=self.function_call.arguments,
+            extra=dict(self.function_call.extra),
+        )
+        tool_output = make_tool_output(fnc_call=fnc_call, output=message, exception=None)
+        # fall back to a stub when the message isn't a valid tool output (e.g. raw object)
+        if tool_output.fnc_call_out is None:
+            fnc_call_out = FunctionCallOutput(
+                name=fnc_call.name,
+                call_id=fnc_call.call_id,
+                output=str(message or ""),
+                is_error=False,
+            )
+        else:
+            fnc_call_out = tool_output.fnc_call_out
+        return (fnc_call, fnc_call_out)
 
 
 EventTypes = Literal[
