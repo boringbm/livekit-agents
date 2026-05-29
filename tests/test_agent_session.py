@@ -732,6 +732,7 @@ async def test_backchannel_boundary_suppresses_start_boundary_backchannel() -> N
         endpointing=BaseEndpointing(min_delay=0.1, max_delay=1.0),
         stt=None,
         vad=None,
+        using_default_vad=False,
         interruption_detection=None,
         turn_detection="vad",
     )
@@ -763,6 +764,7 @@ async def _make_stt_eos_recognition() -> AudioRecognition:
         endpointing=BaseEndpointing(min_delay=0.0, max_delay=0.0),
         stt=None,
         vad=None,
+        using_default_vad=False,
         interruption_detection=None,
         turn_detection="stt",
     )
@@ -819,6 +821,7 @@ async def test_backchannel_boundary_releases_end_boundary_transcript() -> None:
         endpointing=BaseEndpointing(min_delay=0.1, max_delay=1.0),
         stt=None,
         vad=None,
+        using_default_vad=False,
         interruption_detection=None,
         turn_detection="vad",
     )
@@ -957,6 +960,7 @@ async def test_force_flush_held_transcripts_emits_buffered_events() -> None:
         endpointing=BaseEndpointing(min_delay=0.1, max_delay=1.0),
         stt=None,
         vad=None,
+        using_default_vad=False,
         interruption_detection=None,
         turn_detection="manual",
     )
@@ -1396,3 +1400,75 @@ async def test_silent_tool_call_pause_state_does_not_leak_into_tool_reply() -> N
     assert transitions[silent_step_finished + 1] == ("listening", "speaking")
     assert false_interruption_events
     assert false_interruption_events[-1].resumed is True
+
+
+async def test_default_vad_is_auto_provisioned() -> None:
+    from livekit.agents.voice.agent_session import AgentSession
+
+    session = AgentSession()
+    try:
+        assert session.vad is not None
+        assert session._using_default_vad is True
+    finally:
+        await session.aclose()
+
+
+async def test_explicit_vad_none_opts_out() -> None:
+    from livekit.agents.voice.agent_session import AgentSession
+
+    session = AgentSession(vad=None)
+    try:
+        assert session.vad is None
+        assert session._using_default_vad is False
+    finally:
+        await session.aclose()
+
+
+async def test_user_supplied_vad_clears_default_flag() -> None:
+    from livekit.agents.voice.agent_session import AgentSession
+
+    from .fake_vad import FakeVAD
+
+    user_vad = FakeVAD(fake_user_speeches=[])
+
+    session = AgentSession(vad=user_vad)
+    try:
+        assert session.vad is user_vad
+        assert session._using_default_vad is False
+    finally:
+        await session.aclose()
+
+
+async def test_default_turn_detection_builds_default_eot() -> None:
+    """No turn_detection given → session auto-provisions a default AudioTurnDetector."""
+    from livekit.agents.voice.agent_session import AgentSession
+    from livekit.agents.voice.turn import _StreamingTurnDetector
+
+    session = AgentSession()
+    try:
+        assert isinstance(session.turn_detection, _StreamingTurnDetector)
+    finally:
+        await session.aclose()
+
+
+async def test_turn_detection_none_opts_out() -> None:
+    """Explicit None opts out of turn detection (no default detector built)."""
+    from livekit.agents.voice.agent_session import AgentSession
+
+    session = AgentSession(turn_handling={"turn_detection": None})
+    try:
+        assert session.turn_detection is None
+    finally:
+        await session.aclose()
+
+
+async def test_user_supplied_turn_detector_passes_through() -> None:
+    from livekit.agents import inference
+    from livekit.agents.voice.agent_session import AgentSession
+
+    user_detector = inference.AudioTurnDetector(model="turn-detector-mini")
+    session = AgentSession(turn_handling={"turn_detection": user_detector})
+    try:
+        assert session.turn_detection is user_detector
+    finally:
+        await session.aclose()

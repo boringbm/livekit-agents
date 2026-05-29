@@ -1,13 +1,33 @@
 from __future__ import annotations
 
-from typing import Literal, Protocol
+import asyncio
+from dataclasses import dataclass
+from typing import Literal, Protocol, runtime_checkable
 
 from typing_extensions import TypedDict
 
+from livekit import rtc
+
 from ..language import LanguageCode
 from ..llm import ChatContext
-from ..types import NOT_GIVEN, NotGivenOr
+from ..types import (
+    DEFAULT_API_CONNECT_OPTIONS,
+    NOT_GIVEN,
+    APIConnectOptions,
+    NotGivenOr,
+)
 from ..utils import is_given
+
+
+@dataclass
+class TurnDetectionEvent:
+    type: Literal["eot_prediction"]
+    end_of_turn_probability: float
+    last_speaking_time: float
+    detection_delay: float | None = None
+    """Latest input audio creation time -> prediction receive time."""
+    inference_duration: float | None = None
+    """Server-side model inference time."""
 
 
 class _TurnDetector(Protocol):
@@ -28,7 +48,56 @@ class _TurnDetector(Protocol):
     ) -> float: ...
 
 
-TurnDetectionMode = Literal["stt", "vad", "realtime_llm", "manual"] | _TurnDetector
+@runtime_checkable
+class _StreamingTurnDetectorStream(_TurnDetector, Protocol):
+    # allow None chat_ctx for the streaming model
+    async def predict_end_of_turn(
+        self, chat_ctx: ChatContext | None = None, *, timeout: float | None = None
+    ) -> float: ...
+
+    @property
+    def is_active(self) -> bool: ...
+    @property
+    def is_inference_running(self) -> bool: ...
+    @property
+    def preemptive_request_id(self) -> str | None: ...
+    @property
+    def last_prediction(self) -> TurnDetectionEvent | None: ...
+
+    def update_language(self, language: LanguageCode | None) -> None: ...
+
+    def warmup(self) -> asyncio.Future[float]: ...
+    def activate(self, trigger: str | None = None) -> None: ...
+    def deactivate(self, trigger: str | None = None) -> None: ...
+    def flush(self, reason: str | None = None) -> None: ...
+    def push_audio(self, frame: rtc.AudioFrame) -> None: ...
+    def end_input(self) -> None: ...
+    async def aclose(self) -> None: ...
+
+
+@runtime_checkable
+class _StreamingTurnDetector(Protocol):
+    """Turn detector that hands out a per-session stream instead of resolving
+    inline. Per-language threshold lookups (``unlikely_threshold`` /
+    ``supports_language``) live on the stream, not the detector — after a
+    cloud→local fallback they need to reflect the active backend's rescaled
+    view, which is per-session state."""
+
+    @property
+    def model(self) -> str: ...
+    @property
+    def provider(self) -> str: ...
+
+    def stream(
+        self,
+        *,
+        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+    ) -> _StreamingTurnDetectorStream: ...
+
+
+TurnDetectionMode = (
+    Literal["stt", "vad", "realtime_llm", "manual"] | _TurnDetector | _StreamingTurnDetector
+)
 """
 The mode of turn detection to use.
 

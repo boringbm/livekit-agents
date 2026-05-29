@@ -1,0 +1,144 @@
+"""Audio end-of-turn detector with cloud → local fallback."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import aiohttp
+
+from ... import utils
+from ...language import LanguageCode
+from ...log import logger
+from ...types import (
+    DEFAULT_API_CONNECT_OPTIONS,
+    NOT_GIVEN,
+    APIConnectOptions,
+    NotGivenOr,
+)
+from ...utils import is_given
+from .._utils import get_default_inference_url
+from .base import (
+    DEFAULT_SAMPLE_RATE,
+    TurnDetectorOptions,
+    _AudioTurnDetectionTransport,
+    _AudioTurnDetector,
+    _AudioTurnDetectorStream,
+)
+from .languages import TurnDetectorModels, materialize_thresholds
+from .transports import _CloudTransport, _CloudTransportOptions, _LocalTransport
+
+__all__ = ["AudioTurnDetector"]
+
+
+class AudioTurnDetector(_AudioTurnDetector):
+    def __init__(
+        self,
+        *,
+        model: NotGivenOr[TurnDetectorModels] = NOT_GIVEN,
+        unlikely_threshold: NotGivenOr[float | dict[LanguageCode | str, float]] = NOT_GIVEN,
+        base_url: NotGivenOr[str] = NOT_GIVEN,
+        api_key: NotGivenOr[str] = NOT_GIVEN,
+        api_secret: NotGivenOr[str] = NOT_GIVEN,
+        sample_rate: int = DEFAULT_SAMPLE_RATE,
+        http_session: aiohttp.ClientSession | None = None,
+        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+    ) -> None:
+        auto = not is_given(model)
+        resolved_model: TurnDetectorModels = (
+            model
+            if is_given(model)
+            else (
+                "turn-detector"
+                if (utils.is_hosted() or utils.is_dev_mode())
+                else "turn-detector-mini"
+            )
+        )
+
+        cloud_opts: _CloudTransportOptions | None = None
+
+        if resolved_model == "turn-detector":
+            lk_base_url = utils.resolve_env_var(
+                base_url,
+                "LIVEKIT_INFERENCE_URL",
+                default=get_default_inference_url(),
+            )
+            lk_api_key = utils.resolve_env_var(
+                api_key, "LIVEKIT_INFERENCE_API_KEY", "LIVEKIT_API_KEY", default=""
+            )
+            lk_api_secret = utils.resolve_env_var(
+                api_secret,
+                "LIVEKIT_INFERENCE_API_SECRET",
+                "LIVEKIT_API_SECRET",
+                default="",
+            )
+            missing: list[str] = []
+            if not lk_base_url:
+                missing.append("LIVEKIT_INFERENCE_URL")
+            if not lk_api_key:
+                missing.append("LIVEKIT_API_KEY")
+            if not lk_api_secret:
+                missing.append("LIVEKIT_API_SECRET")
+            if missing:
+                if auto:
+                    logger.warning(
+                        "LIVEKIT_INFERENCE_URL is set but %s missing; "
+                        "falling back to the turn-detector-mini model",
+                        ", ".join(missing),
+                    )
+                    resolved_model = "turn-detector-mini"
+                else:
+                    raise ValueError(
+                        f"AudioTurnDetector(model='turn-detector') requires "
+                        f"{', '.join(missing)} (env or constructor argument)."
+                    )
+            else:
+                cloud_opts = _CloudTransportOptions(
+                    base_url=lk_base_url,
+                    api_key=lk_api_key,
+                    api_secret=lk_api_secret,
+                    conn_options=conn_options,
+                )
+
+        opts = TurnDetectorOptions(
+            sample_rate=sample_rate,
+            thresholds=materialize_thresholds(unlikely_threshold, resolved_model),
+        )
+        super().__init__(opts=opts)
+
+        self._model: TurnDetectorModels = resolved_model
+        self._cloud_opts = cloud_opts
+        self._http_session = http_session
+
+    @property
+    def model(self) -> TurnDetectorModels:
+        return self._model
+
+    def stream(
+        self,
+        *,
+        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+    ) -> _AudioTurnDetectorStream:
+        cloud_opts = (
+            replace(self._cloud_opts, conn_options=conn_options)
+            if self._cloud_opts is not None
+            else None
+        )
+
+        transport: _AudioTurnDetectionTransport
+        if self._model == "turn-detector":
+            assert cloud_opts is not None, "turn-detector requires cloud_opts"
+            transport = _CloudTransport(
+                detector=self,
+                opts=self._opts,
+                cloud_opts=cloud_opts,
+                http_session=self._http_session,
+            )
+        else:
+            transport = _LocalTransport(opts=self._opts)
+
+        return _AudioTurnDetectorStream(
+            detector=self,
+            opts=self._opts,
+            transport=transport,
+            model=self._model,
+        )

@@ -9,14 +9,12 @@ from livekit.agents import (
     AgentSession,
     AutoSubscribe,
     JobContext,
-    JobProcess,
     cli,
     inference,
     mcp,
     metrics,
 )
-from livekit.plugins import silero
-from livekit.plugins.turn_detector.multilingual import MultilingualModel
+from livekit.agents.inference import AudioTurnDetector
 
 load_dotenv(dotenv_path=".env.local")
 logger = logging.getLogger("voice-agent")
@@ -33,7 +31,7 @@ class Assistant(Agent):
             llm=inference.LLM("google/gemini-2.5-flash"),
             tts=inference.TTS("rime/arcana"),
             # use LiveKit's transformer-based turn detector
-            turn_detection=MultilingualModel(),
+            turn_detection=AudioTurnDetector(),
         )
 
     async def on_enter(self):
@@ -43,13 +41,6 @@ class Assistant(Agent):
 
 
 server = AgentServer()
-
-
-def prewarm(proc: JobProcess):
-    proc.userdata["vad"] = silero.VAD.load()
-
-
-server.setup_fnc = prewarm
 
 
 @server.rtc_session()
@@ -75,7 +66,6 @@ async def entrypoint(ctx: JobContext):
         logger.warning("ZAPIER_MCP_SERVER environment variable not set. MCP integration disabled.")
 
     session = AgentSession(
-        vad=ctx.proc.userdata["vad"],
         # minimum delay for endpointing, used when turn detector believes the user is done with their turn  # noqa: E501
         min_endpointing_delay=0.5,
         # maximum delay for endpointing, used when turn detector does not believe the user is done with their turn  # noqa: E501
