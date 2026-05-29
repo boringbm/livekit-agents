@@ -170,6 +170,7 @@ class AudioRecognition:
         self._last_final_transcript_time: float | None = None
         self._last_speaking_time: float | None = None
         self._speech_start_time: float | None = None
+        self._stt_end_of_speech_received = False
 
         # used for manual commit_user_turn
         self._final_transcript_received = asyncio.Event()
@@ -703,6 +704,7 @@ class AudioRecognition:
         self._last_final_transcript_time = None
         self._speech_start_time = None
         self._last_speaking_time = None
+        self._stt_end_of_speech_received = False
         self._vad_speech_started = False
         self._user_turn_committed = False
         self._turn_tracker = _UserTurnTracker()
@@ -870,6 +872,17 @@ class AudioRecognition:
             if has_stt_end_time and self._input_started_at is not None
             else time.time()
         )
+
+        if ev.type == stt.SpeechEventType.START_OF_SPEECH and self._vad is None:
+            self._stt_end_of_speech_received = False
+        elif ev.type == stt.SpeechEventType.END_OF_SPEECH and self._vad is None:
+            self._stt_end_of_speech_received = True
+            self._last_speaking_time = stt_last_speaking_time
+
+            if self._vad_base_turn_detection and self._audio_transcript and not self._speaking:
+                chat_ctx = self._hooks.retrieve_chat_ctx().copy()
+                self._run_eou_detection(chat_ctx)
+
         if ev.type == stt.SpeechEventType.FINAL_TRANSCRIPT:
             transcript = ev.alternatives[0].text
             language = ev.alternatives[0].language
@@ -906,8 +919,12 @@ class AudioRecognition:
             self._audio_interim_transcript = ""
             self._audio_preflight_transcript = ""
 
-            if not self._vad or self._last_speaking_time is None:
-                # vad disabled or missed a speech, use stt timestamp
+            if self._last_speaking_time is None or (
+                not self._vad and not self._stt_end_of_speech_received
+            ):
+                # No speech-end timestamp is available from VAD or STT, so fall
+                # back to the STT transcript timestamp. If STT already emitted
+                # END_OF_SPEECH, preserve that timestamp for latency metrics.
                 self._last_speaking_time = stt_last_speaking_time
 
             # check user turn limit after accumulating transcript
@@ -962,8 +979,10 @@ class AudioRecognition:
             self._audio_preflight_transcript = (self._audio_transcript + " " + transcript).lstrip()
             self._audio_interim_transcript = transcript
 
-            if not self._vad or self._last_speaking_time is None:
-                # vad disabled or missed a speech, use stt timestamp
+            if self._last_speaking_time is None or (
+                not self._vad and not self._stt_end_of_speech_received
+            ):
+                # Same rationale as in the FINAL_TRANSCRIPT handler above.
                 self._last_speaking_time = stt_last_speaking_time
 
             if self._turn_detection_mode != "manual" or self._user_turn_committed:
@@ -1012,7 +1031,7 @@ class AudioRecognition:
 
             self._speaking = False
             self._user_turn_committed = True
-            if not self._vad or self._last_speaking_time is None:
+            if self._last_speaking_time is None:
                 # vad disabled or missed a speech, use stt timestamp
                 self._last_speaking_time = stt_last_speaking_time
 
@@ -1233,6 +1252,7 @@ class AudioRecognition:
                     self._speech_start_time = None
                     self._vad_speech_started = False
                     self._last_speaking_time = None
+                    self._stt_end_of_speech_received = False
 
             self._user_turn_committed = False
 
