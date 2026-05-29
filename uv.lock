@@ -38,6 +38,7 @@ members = [
     "livekit-plugins-gladia",
     "livekit-plugins-gnani",
     "livekit-plugins-google",
+    "livekit-plugins-google-adk",
     "livekit-plugins-gradium",
     "livekit-plugins-groq",
     "livekit-plugins-hamming",
@@ -2522,6 +2523,16 @@ requires-dist = [
     { name = "google-genai", marker = "python_full_version >= '3.10'", specifier = ">=1.55" },
     { name = "livekit-agents", editable = "livekit-agents" },
 ]
+
+[[package]]
+name = "livekit-plugins-google-adk"
+source = { editable = "livekit-plugins/livekit-plugins-google-adk" }
+dependencies = [
+    { name = "livekit-agents" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "livekit-agents", editable = "livekit-agents" }]
 
 [[package]]
 name = "livekit-plugins-gradium"
